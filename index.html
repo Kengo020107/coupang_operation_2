@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>注文プロセス - スライドプレイヤー</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #111;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      font-family: sans-serif;
+      color: #fff;
+      overflow: hidden;
+    }
+
+    #slide-container {
+      position: relative;
+      flex: 1;
+      background: #000;
+      overflow: hidden;
+    }
+
+    .slide-frame {
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%; height: 100%;
+      border: none;
+      visibility: hidden;
+    }
+
+    .slide-frame.visible {
+      visibility: visible;
+    }
+
+    /* Loading overlay */
+    #loading {
+      position: absolute;
+      inset: 0;
+      background: #000;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      gap: 20px;
+    }
+    #loading-text { font-size: 16px; color: #aaa; }
+    #loading-bar-wrap {
+      width: 300px; height: 6px;
+      background: #333; border-radius: 3px;
+    }
+    #loading-bar {
+      height: 100%; background: #4a9eff;
+      border-radius: 3px; width: 0%;
+      transition: width 0.3s;
+    }
+
+    /* Ended overlay */
+    #ended-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      background: rgba(0,0,0,0.6);
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+      z-index: 50;
+    }
+    #ended-overlay.show { display: flex; }
+    #ended-msg {
+      background: rgba(0,0,0,0.8);
+      padding: 24px 40px;
+      border-radius: 12px;
+      text-align: center;
+    }
+
+    /* Controls */
+    #controls {
+      background: #1e1e1e;
+      border-top: 1px solid #333;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      background: #3a3a3a;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 18px;
+      cursor: pointer;
+      transition: background 0.1s;
+      line-height: 1;
+    }
+    .btn:hover:not(:disabled) { background: #555; }
+    .btn:disabled { opacity: 0.3; cursor: default; }
+
+    #progress-wrap {
+      flex: 1;
+      height: 8px;
+      background: #3a3a3a;
+      border-radius: 4px;
+      cursor: pointer;
+      position: relative;
+    }
+    #progress-fill {
+      height: 100%;
+      background: #4a9eff;
+      border-radius: 4px;
+      width: 0%;
+      pointer-events: none;
+    }
+
+    #slide-count {
+      font-size: 13px;
+      color: #888;
+      min-width: 80px;
+      text-align: right;
+    }
+  </style>
+</head>
+<body>
+
+<div id="slide-container">
+  <div id="loading">
+    <div id="loading-text">スライドを先読み中... 0 / 241</div>
+    <div id="loading-bar-wrap"><div id="loading-bar"></div></div>
+  </div>
+  <div id="ended-overlay">
+    <div id="ended-msg">✅ 再生が終了しました<br><small style="font-size:14px;color:#aaa;margin-top:8px;display:block">⏮ で最初に戻れます</small></div>
+  </div>
+</div>
+
+<div id="controls">
+  <button class="btn" id="btn-rewind" title="最初に戻る">⏮</button>
+  <button class="btn" id="btn-prev" title="前のスライド">◀</button>
+  <button class="btn" id="btn-play" disabled>▶</button>
+  <button class="btn" id="btn-next" title="次のスライド">▶|</button>
+  <div id="progress-wrap"><div id="progress-fill"></div></div>
+  <div id="slide-count">- / 241</div>
+</div>
+
+<script>
+const TOTAL = 241;
+const PRES_ID = '1navbNhHBHQeOBDiKULweOQbvmKulUAdb-8UTh8N_nA8';
+const POOL_SIZE = 25;       // number of iframes in pool
+const AHEAD = 15;            // slides to preload ahead
+const BEHIND = 8;            // slides to keep behind
+const PRELOAD_BATCH = 241;   // preload all slides before starting
+const DELAY = 1000;
+
+function slideUrl(n) {
+  return `https://docs.google.com/presentation/d/${PRES_ID}/embed?start=false&loop=false&delayms=99999&slide=id.p${n}`;
+}
+
+// --- Pool setup ---
+const container = document.getElementById('slide-container');
+const pool = []; // { el: iframe, slide: null|number, loaded: bool }
+
+for (let i = 0; i < POOL_SIZE; i++) {
+  const fr = document.createElement('iframe');
+  fr.className = 'slide-frame';
+  fr.allowFullscreen = true;
+  container.appendChild(fr);
+  pool.push({ el: fr, slide: null, loaded: false });
+}
+
+// --- State ---
+let current = 1;
+let playing = false;
+let ended = false;
+let timer = null;
+let ready = false;
+
+// --- UI refs ---
+const loadingEl    = document.getElementById('loading');
+const loadingText  = document.getElementById('loading-text');
+const loadingBar   = document.getElementById('loading-bar');
+const endedOverlay = document.getElementById('ended-overlay');
+const btnPlay      = document.getElementById('btn-play');
+const btnRewind    = document.getElementById('btn-rewind');
+const btnPrev      = document.getElementById('btn-prev');
+const btnNext      = document.getElementById('btn-next');
+const progressFill = document.getElementById('progress-fill');
+const slideCount   = document.getElementById('slide-count');
+const progressWrap = document.getElementById('progress-wrap');
+
+// --- Pool logic ---
+function getEntry(slideNum) {
+  return pool.find(p => p.slide === slideNum) || null;
+}
+
+function evictEntry(targetSlide) {
+  // Never evict slides in keep-window
+  const keepMin = current - BEHIND;
+  const keepMax = current + AHEAD;
+
+  // Prefer: null entries > entries outside window, picking furthest from targetSlide
+  let best = null, bestDist = -1;
+  for (const p of pool) {
+    if (p.slide === current) continue; // never evict current
+    const inWindow = p.slide !== null && p.slide >= keepMin && p.slide <= keepMax;
+    if (inWindow) continue;
+    const dist = p.slide === null ? 999999 : Math.abs(p.slide - targetSlide);
+    if (dist > bestDist) { bestDist = dist; best = p; }
+  }
+  return best;
+}
+
+function loadSlide(slideNum) {
+  if (slideNum < 1 || slideNum > TOTAL) return;
+  if (getEntry(slideNum)) return; // already loaded/loading
+
+  const entry = evictEntry(slideNum);
+  if (!entry) return; // pool full with important slides
+
+  entry.slide = slideNum;
+  entry.loaded = false;
+  entry.el.onload = () => { entry.loaded = true; };
+  entry.el.src = slideUrl(slideNum);
+}
+
+function showSlide(n) {
+  // Hide all
+  pool.forEach(p => p.el.classList.remove('visible'));
+
+  // Show target
+  const entry = getEntry(n);
+  if (entry) entry.el.classList.add('visible');
+
+  current = n;
+  updateUI();
+
+  // Preload window
+  for (let i = 1; i <= AHEAD; i++) loadSlide(n + i);
+  for (let i = 1; i <= BEHIND; i++) loadSlide(n - i);
+}
+
+function updateUI() {
+  slideCount.textContent = `${current} / ${TOTAL}`;
+  progressFill.style.width = `${((current - 1) / (TOTAL - 1)) * 100}%`;
+  btnPlay.textContent = playing ? '⏸' : '▶';
+  btnPrev.disabled = current <= 1;
+  btnNext.disabled = current >= TOTAL || ended;
+}
+
+// --- Preload all slides then start ---
+let loadedCount = 0;
+const loadedSet = new Set();
+
+function preloadAll() {
+  // Load slides sequentially into a temporary set of iframes,
+  // reusing pool entries as we go.
+  // Actually, just bulk-load using hidden iframes outside the pool for preloading,
+  // then transfer to pool on demand.
+  // Simpler: load all 241 into 241 hidden iframes (memory-heavy but ensures no flicker).
+  // For 241 slides, this is reasonable.
+
+  // Create all iframes upfront
+  const allFrames = [];
+  for (let i = 1; i <= TOTAL; i++) {
+    const fr = document.createElement('iframe');
+    fr.style.cssText = 'position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px';
+    fr.onload = () => {
+      loadedSet.add(i);
+      loadedCount++;
+      const pct = Math.round((loadedCount / TOTAL) * 100);
+      loadingText.textContent = `スライドを先読み中... ${loadedCount} / ${TOTAL}`;
+      loadingBar.style.width = pct + '%';
+
+      if (loadedCount >= TOTAL) {
+        // All loaded! Replace pool iframes with these
+        startPlayer(allFrames);
+      }
+    };
+    fr.src = slideUrl(i);
+    document.body.appendChild(fr);
+    allFrames.push(fr);
+  }
+}
+
+function startPlayer(allFrames) {
+  // Move all frames into the container, hide them
+  allFrames.forEach((fr, idx) => {
+    fr.style.cssText = '';
+    fr.className = 'slide-frame';
+    container.appendChild(fr);
+  });
+
+  // Hide loading overlay
+  loadingEl.style.display = 'none';
+  ready = true;
+
+  // Show slide 1
+  allFrames[0].classList.add('visible');
+  current = 1;
+  playing = true;
+  btnPlay.disabled = false;
+  updateUI();
+  startTimer();
+}
+
+function startTimer() {
+  clearInterval(timer);
+  timer = setInterval(() => {
+    if (current >= TOTAL) {
+      clearInterval(timer);
+      playing = false;
+      ended = true;
+      endedOverlay.classList.add('show');
+      btnPlay.disabled = true;
+      btnNext.disabled = true;
+      updateUI();
+    } else {
+      advanceTo(current + 1);
+    }
+  }, DELAY);
+}
+
+function advanceTo(n) {
+  if (n < 1 || n > TOTAL) return;
+  // All iframes are pre-loaded — just toggle visibility
+  const frames = container.querySelectorAll('.slide-frame');
+  frames.forEach(f => f.classList.remove('visible'));
+  frames[n - 1].classList.add('visible');
+  current = n;
+  updateUI();
+}
+
+// --- Controls ---
+btnPlay.addEventListener('click', () => {
+  if (!ready) return;
+  if (playing) {
+    clearInterval(timer);
+    playing = false;
+  } else {
+    if (ended) return;
+    playing = true;
+    startTimer();
+  }
+  updateUI();
+});
+
+btnRewind.addEventListener('click', () => {
+  if (!ready) return;
+  clearInterval(timer);
+  ended = false;
+  playing = false;
+  endedOverlay.classList.remove('show');
+  btnPlay.disabled = false;
+  btnNext.disabled = false;
+  advanceTo(1);
+  updateUI();
+});
+
+btnPrev.addEventListener('click', () => {
+  if (!ready || current <= 1) return;
+  clearInterval(timer);
+  ended = false;
+  endedOverlay.classList.remove('show');
+  btnPlay.disabled = false;
+  btnNext.disabled = false;
+  advanceTo(current - 1);
+  if (playing) startTimer();
+});
+
+btnNext.addEventListener('click', () => {
+  if (!ready || current >= TOTAL) return;
+  clearInterval(timer);
+  advanceTo(current + 1);
+  if (current >= TOTAL) {
+    playing = false;
+    ended = true;
+    endedOverlay.classList.add('show');
+    btnPlay.disabled = true;
+    btnNext.disabled = true;
+    updateUI();
+  } else if (playing) {
+    startTimer();
+  }
+});
+
+progressWrap.addEventListener('click', (e) => {
+  if (!ready) return;
+  const rect = progressWrap.getBoundingClientRect();
+  const ratio = (e.clientX - rect.left) / rect.width;
+  const target = Math.max(1, Math.min(TOTAL, Math.round(ratio * (TOTAL - 1)) + 1));
+  clearInterval(timer);
+  ended = false;
+  endedOverlay.classList.remove('show');
+  btnPlay.disabled = false;
+  btnNext.disabled = false;
+  advanceTo(target);
+  if (playing) startTimer();
+});
+
+// --- Start ---
+preloadAll();
+</script>
+</body>
+</html>
